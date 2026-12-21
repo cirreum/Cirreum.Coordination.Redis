@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- Targets `net11.0` only. `net10.0` applications stay on 1.x. See [MIGRATION-v2.md](MIGRATION-v2.md).
+- On `Cirreum.Coordination` 2.0. `UseRedis()` now also replaces `ILeaseProvider`.
+
+### Added
+
+- `ILeaseProvider` on Redis. A lease is taken with `SET NX PX`; its fencing number is kept in a second key with the
+  same hash tag and is the higher of the last number + 1 and the server's time, so it keeps rising after that key
+  expires. Renewing and releasing compare the token in a script.
+- `onReconnected` is called after the subscription connection is restored, on the subscription's queue.
+- `UseRedis(healthCheck: true)` adds a health check, off by default. It pings the connection and reports
+  *Degraded*, never *Unhealthy*, when Redis cannot be reached.
+- Tests against a real Redis, started with Docker or named by `REDIS_TEST_CONNECTION`.
+
+### Fixed
+
+- A signal handler that throws is logged. The exception was dropped.
+
 ## [1.2.6] - 2026-12-14
 
 ### Updated

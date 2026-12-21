@@ -40,6 +40,28 @@ public sealed class RedisCoordinationRegistrationTests {
 	}
 
 	[Fact]
+	public void UseRedis_replaces_an_in_memory_lease() {
+		var services = ServicesWithRedis();
+
+		services.AddCoordination(c => c.UseInMemory().UseRedis());
+
+		using var provider = services.BuildServiceProvider();
+		provider.GetRequiredService<ILeaseProvider>().Should().BeOfType<RedisLeaseProvider>();
+		services.Count(d => d.ServiceType == typeof(ILeaseProvider)).Should().Be(1);
+	}
+
+	[Fact]
+	public void UseRedis_replaces_the_fail_closed_lease_sentinel() {
+		var services = ServicesWithRedis();
+		services.RequireLeases();
+
+		services.AddCoordination(c => c.UseRedis());
+
+		using var provider = services.BuildServiceProvider();
+		provider.GetRequiredService<ILeaseProvider>().Should().BeOfType<RedisLeaseProvider>();
+	}
+
+	[Fact]
 	public void UseRedis_replaces_the_fail_closed_sentinel_when_coordination_was_pulled_first() {
 		var services = ServicesWithRedis();
 

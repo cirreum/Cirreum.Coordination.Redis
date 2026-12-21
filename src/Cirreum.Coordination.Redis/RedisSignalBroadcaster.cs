@@ -1,6 +1,7 @@
 namespace Cirreum.Coordination.Redis;
 
 using Cirreum.Coordination;
+using Microsoft.Extensions.Logging;
 using StackExchange.Redis;
 using System.Threading.Channels;
 
@@ -16,11 +17,15 @@ using System.Threading.Channels;
 /// </summary>
 /// <remarks>
 /// Each subscription drains through its own sequential pump (a single-reader queue fed from the Redis
-/// callback): the handler runs one signal at a time, in arrival order, off the Redis callback thread. A
-/// faulted handler is isolated per-signal and never tears down the subscription — the adapter is
-/// deliberately logger-free (blind), so failure reporting belongs to the handler itself.
+/// callback): the handler runs one signal at a time, in arrival order, off the Redis callback thread. When the
+/// subscription connection is restored, <c>onReconnected</c> is queued on the same pump, so it never runs at the
+/// same time as the handler. A failed handler or callback is logged and never tears down the subscription.
 /// </remarks>
-internal sealed class RedisSignalBroadcaster(IConnectionMultiplexer connection, CoordinationScope? scope = null) : ISignalBroadcaster {
+internal sealed partial class RedisSignalBroadcaster(
+	IConnectionMultiplexer connection,
+	CoordinationScope? scope = null,
+	ILogger<RedisSignalBroadcaster>? logger = null
+) : ISignalBroadcaster {
 
 	private readonly string _channelPrefix = RedisCoordinationKeySpace.RootFor(scope) + "signal:";
 
@@ -43,6 +48,7 @@ internal sealed class RedisSignalBroadcaster(IConnectionMultiplexer connection, 
 	public async ValueTask SubscribeAsync(
 		string channel,
 		Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> handler,
+		Func<CancellationToken, ValueTask>? onReconnected,
 		CancellationToken cancellationToken = default) {
 
 		ArgumentException.ThrowIfNullOrWhiteSpace(channel);
@@ -51,8 +57,18 @@ internal sealed class RedisSignalBroadcaster(IConnectionMultiplexer connection, 
 
 		// The pump starts before the Redis subscribe so no signal can arrive without a drain in place; it
 		// then lives for the application's lifetime, matching the contract's no-unsubscribe model.
-		var queue = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true });
-		_ = PumpAsync(queue.Reader, handler);
+		// A null item marks a restored connection.
+		var queue = Channel.CreateUnbounded<byte[]?>(new UnboundedChannelOptions { SingleReader = true });
+		_ = this.PumpAsync(channel, queue.Reader, handler, onReconnected);
+
+		if (onReconnected is not null) {
+			// Raised once the connection is usable again; the client subscribes again on its own when it reconnects.
+			connection.ConnectionRestored += (_, e) => {
+				if (e.ConnectionType == ConnectionType.Subscription) {
+					queue.Writer.TryWrite(null);
+				}
+			};
+		}
 
 		await connection
 			.GetSubscriber()
@@ -62,19 +78,38 @@ internal sealed class RedisSignalBroadcaster(IConnectionMultiplexer connection, 
 			.ConfigureAwait(false);
 	}
 
-	private static async Task PumpAsync(
-		ChannelReader<byte[]> reader,
-		Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> handler) {
+	private async Task PumpAsync(
+		string channel,
+		ChannelReader<byte[]?> reader,
+		Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> handler,
+		Func<CancellationToken, ValueTask>? onReconnected) {
 
 		await foreach (var payload in reader.ReadAllAsync().ConfigureAwait(false)) {
 			try {
-				await handler(payload, CancellationToken.None).ConfigureAwait(false);
-			} catch {
-				// A faulted handler is isolated per-signal; the subscription must survive it.
+				if (payload is null) {
+					await onReconnected!(CancellationToken.None).ConfigureAwait(false);
+				} else {
+					await handler(payload, CancellationToken.None).ConfigureAwait(false);
+				}
+			} catch (Exception e) {
+				// The subscription must outlive a failed handler.
+				if (logger is not null) {
+					if (payload is null) {
+						LogReconnectedFailed(logger, e, channel);
+					} else {
+						LogHandlerFailed(logger, e, channel);
+					}
+				}
 			}
 		}
 	}
 
 	private RedisChannel ToRedisChannel(string channel) => RedisChannel.Literal(this._channelPrefix + channel);
+
+	[LoggerMessage(EventId = 1, Level = LogLevel.Error, Message = "A handler for signals on channel '{Channel}' failed.")]
+	private static partial void LogHandlerFailed(ILogger logger, Exception exception, string channel);
+
+	[LoggerMessage(EventId = 2, Level = LogLevel.Error, Message = "The reconnection callback for signals on channel '{Channel}' failed.")]
+	private static partial void LogReconnectedFailed(ILogger logger, Exception exception, string channel);
 
 }

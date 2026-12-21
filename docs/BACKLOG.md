@@ -16,14 +16,3 @@ forcing function (a related change, a consumer upgrade, a coordinated multi-repo
   design discussions: promote to an ADR.
 
 ## Queued
-
-### Live-Redis integration test pass
-
-- **SemVer:** Unspecified
-- **Trigger:** A CI service container (or Testcontainers) for Redis is wired into the test pipeline.
-- **Noted:** 2026-06-06
-- The shipped unit tests mock `IDatabase` to verify the adapter's wiring and result interpretation; they
-  do not exercise a real server. Add an integration suite (skipped when no `REDIS_TEST_CONNECTION` is
-  present) asserting true end-to-end atomicity: concurrent `SET NX` admitting exactly one winner, the Lua
-  fixed-window counter enforcing the limit across connections, and PX/PEXPIRE expiry releasing claims.
-

@@ -24,7 +24,9 @@ across **every instance** sharing the connection (unlike the in-memory default):
 - **`ISignalBroadcaster`** — Redis pub/sub on `cirreum:coordination:signal:{channel}`: at-most-once,
   unbuffered live signals to currently-connected subscribers only (a nudge, not a durable message). Each
   subscription drains through its own sequential pump, so the handler runs one signal at a time, in arrival
-  order, and a faulted handler never tears down the subscription.
+  order; a handler that throws is logged and never tears down the subscription.
+- **`ILeaseProvider`** — a named lease with one holder at a time, with a fencing number that rises with each
+  taking. See [Leases](#leases).
 
 It is **blind**: it owns no connection configuration, resolving the application-provided
 `IConnectionMultiplexer` from DI — by default the same connection the rest of your app already uses, or a
@@ -69,6 +71,7 @@ application touches:
 cirreum:coordination:MyApp:Production:replay:{sha256}
 cirreum:coordination:MyApp:Production:throttle:{key}
 cirreum:coordination:MyApp:Production:signal:{channel}
+cirreum:coordination:MyApp:Production:lease:{name}
 ```
 
 With Redis ACLs (or Azure Managed Redis custom access policies), that's a key glob
@@ -92,10 +95,59 @@ builder.Services.AddKeyedSingleton<IConnectionMultiplexer>(
 builder.Services.AddCoordination(c => c.UseRedis("coordination"));
 ```
 
+### Leases
+
+`UseRedis()` also backs `ILeaseProvider`: a named lease with one holder at a time. A lease is a key holding the
+holder's token, taken with `SET NX PX`; its fencing number lives in a second key with the same hash tag, so one script
+changes both, also on a cluster. The number is the higher of the last number + 1 and the server's time in
+milliseconds, so it keeps rising after that key expires. Renewing and releasing compare the token in a script.
+
+```csharp
+builder.Services.AddCoordination(c => c.UseRedis());
+
+await using var held = await leases.TryHoldAsync("nightly-report", TimeSpan.FromSeconds(60));
+if (held is null) {
+    return;   // another instance has it
+}
+using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, held.Lost);
+await RunReportAsync(held.Lease.FencingNumber, stop.Token);
+```
+
+### Missed signals
+
+Pass `onReconnected` to hear when the subscription connection was lost and restored, so you can reload what you
+keep. It runs on the subscription's queue, never at the same time as the handler. A handler or callback that throws
+is logged and the subscription carries on.
+
+### Health check
+
+Off by default. Turn it on where you choose Redis. It pings the connection `UseRedis` uses and reports *Degraded*,
+never *Unhealthy*, when Redis cannot be reached: the application still runs, with coordination covering one instance.
+
+```csharp
+builder.Services.AddCoordination(c => c.UseRedis(healthCheck: true));
+```
+
+It is named `redis-coordination` and tagged `coordination` and `redis`.
+
+### Azure Managed Redis with a managed identity
+
+With [`Microsoft.Azure.StackExchangeRedis`](https://www.nuget.org/packages/Microsoft.Azure.StackExchangeRedis):
+
+```csharp
+var options = ConfigurationOptions.Parse("my-cache.westus2.redis.azure.net:10000");
+await options.ConfigureForAzureWithTokenCredentialAsync(new DefaultAzureCredential());
+
+builder.Services.AddSingleton<IConnectionMultiplexer>(await ConnectionMultiplexer.ConnectAsync(options));
+builder.Services.AddCoordination(c => c.UseRedis());
+```
+
+Give the identity an access policy limited to your scope's keys and channels (see Scoping).
+
 ## Requirements
 
-- .NET 10.0 or later
-- `Cirreum.Coordination` 1.2+
+- .NET 11.0
+- `Cirreum.Coordination` 2.0
 - A reachable Redis (any deployment that supports `SET NX`, `INCR`, `PEXPIRE`, `PTTL` — i.e. any Redis)
 
 ## Contribution Guidelines
